@@ -13,6 +13,20 @@ interface AlbumArtworkModalProps {
   onClose: () => void;
 }
 
+function resolveArtworkMimeType(file: File): string {
+  const normalized = file.type.trim().toLowerCase();
+  if ((ACCEPTED_ARTWORK_MIME_TYPES as readonly string[]).includes(normalized)) {
+    return normalized;
+  }
+  const lowerName = file.name.toLowerCase();
+  if (lowerName.endsWith('.png')) return 'image/png';
+  if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) return 'image/jpeg';
+  if (lowerName.endsWith('.webp')) return 'image/webp';
+  if (lowerName.endsWith('.gif')) return 'image/gif';
+  if (lowerName.endsWith('.avif')) return 'image/avif';
+  return normalized || 'image/png';
+}
+
 export function AlbumArtworkModal({ open, album, onClose }: AlbumArtworkModalProps) {
   const {
     getAlbumArtworkUrl,
@@ -22,19 +36,26 @@ export function AlbumArtworkModal({ open, album, onClose }: AlbumArtworkModalPro
   } = useAidem();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const previewObjectUrlRef = useRef<string | null>(null);
   const existingCustomUrl = getAlbumArtworkUrl(album.id);
 
-  const [previewDataUrl, setPreviewDataUrl] = useState<string | null>(null);
-  const [selectedMeta, setSelectedMeta] = useState<{ mimeType: string; fileName: string } | null>(
-    null
-  );
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  const revokePreviewUrl = () => {
+    if (previewObjectUrlRef.current) {
+      URL.revokeObjectURL(previewObjectUrlRef.current);
+      previewObjectUrlRef.current = null;
+    }
+  };
+
   useEffect(() => {
     if (!open) return;
-    setPreviewDataUrl(null);
-    setSelectedMeta(null);
+    revokePreviewUrl();
+    setPreviewUrl(null);
+    setSelectedFile(null);
     setError(null);
     setSaving(false);
     if (fileInputRef.current) {
@@ -42,49 +63,51 @@ export function AlbumArtworkModal({ open, album, onClose }: AlbumArtworkModalPro
     }
   }, [open, album.id]);
 
+  useEffect(() => {
+    return () => {
+      revokePreviewUrl();
+    };
+  }, []);
+
   const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
 
     const validation = validateArtworkFile(file);
     if (!validation.valid) {
+      revokePreviewUrl();
       setError(validation.error ?? 'Unsupported image file.');
-      setPreviewDataUrl(null);
-      setSelectedMeta(null);
+      setPreviewUrl(null);
+      setSelectedFile(null);
       return;
     }
 
+    revokePreviewUrl();
+    const objectUrl = URL.createObjectURL(file);
+    previewObjectUrlRef.current = objectUrl;
     setError(null);
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setPreviewDataUrl(reader.result);
-        setSelectedMeta({
-          mimeType: file.type || 'image/png',
-          fileName: file.name,
-        });
-      } else {
-        setError('Could not read the selected image.');
-      }
-    };
-    reader.onerror = () => {
-      setError('Failed to read the selected image file.');
-    };
-    reader.readAsDataURL(file);
+    setPreviewUrl(objectUrl);
+    setSelectedFile(file);
   };
 
   const handleApply = async () => {
-    if (!previewDataUrl || !selectedMeta) return;
+    if (!selectedFile) return;
     setSaving(true);
-    const ok = await setAlbumArtwork({
-      albumId: album.id,
-      dataUrl: previewDataUrl,
-      mimeType: selectedMeta.mimeType,
-      fileName: selectedMeta.fileName,
-      updatedAt: new Date().toISOString(),
-    });
-    setSaving(false);
-    if (ok) onClose();
+    try {
+      const arrayBuffer = await selectedFile.arrayBuffer();
+      const ok = await setAlbumArtwork({
+        albumId: album.id,
+        bytes: new Uint8Array(arrayBuffer),
+        mimeType: resolveArtworkMimeType(selectedFile),
+        fileName: selectedFile.name,
+        updatedAt: new Date().toISOString(),
+      });
+      if (ok) onClose();
+    } catch {
+      setError('Failed to read the selected image file.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleRevert = async () => {
@@ -94,7 +117,7 @@ export function AlbumArtworkModal({ open, album, onClose }: AlbumArtworkModalPro
     if (ok) onClose();
   };
 
-  const activePreviewUrl = previewDataUrl ?? existingCustomUrl;
+  const activePreviewUrl = previewUrl ?? existingCustomUrl;
 
   return (
     <Modal
@@ -116,8 +139,8 @@ export function AlbumArtworkModal({ open, album, onClose }: AlbumArtworkModalPro
 
           <div className="space-y-2.5 text-center sm:text-left min-w-0 flex-1">
             <p className="text-xs font-medium text-slate-700 dark:text-slate-200">
-              {previewDataUrl
-                ? `Ready to apply: ${selectedMeta?.fileName ?? 'Custom image'}`
+              {selectedFile
+                ? `Ready to apply: ${selectedFile.name}`
                 : existingCustomUrl
                 ? 'Using custom album artwork'
                 : album.artwork
@@ -142,7 +165,7 @@ export function AlbumArtworkModal({ open, album, onClose }: AlbumArtworkModalPro
                 onClick={() => fileInputRef.current?.click()}
               >
                 <ImagePlus className="h-3.5 w-3.5" />
-                <span>{existingCustomUrl || previewDataUrl ? 'Replace Image' : 'Choose Image'}</span>
+                <span>{existingCustomUrl || previewUrl ? 'Replace Image' : 'Choose Image'}</span>
               </Button>
               {existingCustomUrl && (
                 <Button
@@ -171,7 +194,7 @@ export function AlbumArtworkModal({ open, album, onClose }: AlbumArtworkModalPro
           </Button>
           <Button
             variant="primary"
-            disabled={!previewDataUrl || saving}
+            disabled={!selectedFile || saving}
             onClick={() => void handleApply()}
           >
             Apply Artwork

@@ -1,0 +1,23 @@
+appId: com.aidem.player
+productName: Aidem
+asar: true
+asarUnpack:
+  - "**/node_modules/better-sqlite3/prebuilds/**"
+  - "**/node_modules/better-sqlite3/build/**"
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

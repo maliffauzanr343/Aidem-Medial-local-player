@@ -174,7 +174,7 @@ export function SettingsPage() {
                 label="Music directory"
                 description={settings.library.musicDirectory}
                 control={
-                  <Button variant="secondary" size="sm" disabled={!bridge.isDesktopRuntime}>
+                  <Button variant="secondary" size="sm" disabled={!bridge.selectDirectory}>
                     <FolderOpen className="h-3.5 w-3.5" />
                     <span>Browse</span>
                   </Button>
@@ -184,7 +184,7 @@ export function SettingsPage() {
                 label="Video directory"
                 description={settings.library.videoDirectory}
                 control={
-                  <Button variant="secondary" size="sm" disabled={!bridge.isDesktopRuntime}>
+                  <Button variant="secondary" size="sm" disabled={!bridge.selectDirectory}>
                     <FolderOpen className="h-3.5 w-3.5" />
                     <span>Browse</span>
                   </Button>
@@ -197,7 +197,7 @@ export function SettingsPage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={!bridge.isDesktopRuntime}
+                    disabled={!bridge.refreshLibrary}
                     onClick={() => void refreshLibrary()}
                   >
                     <RefreshCw className="h-3.5 w-3.5" />

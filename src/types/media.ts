@@ -1,3 +1,5 @@
+import type { AidemDesktopDatabaseAPI } from '../../electron/ipc/contracts';
+
 export type NavigationRoute =
   | 'home'
   | 'music'
@@ -31,6 +33,15 @@ export interface CustomArtworkEntry {
   mimeType: string;
   fileName: string;
   updatedAt: string;
+}
+
+export interface CustomArtworkSaveInput {
+  albumId: string;
+  mimeType: string;
+  fileName: string;
+  updatedAt: string;
+  bytes?: Uint8Array | ArrayBuffer;
+  dataUrl?: string;
 }
 
 export type CustomArtworkMap = Record<string, CustomArtworkEntry>;
@@ -140,6 +151,11 @@ export interface PlaylistItemRef {
   mediaId: string;
   mediaType: 'audio' | 'video';
   addedAt: string;
+  lastKnownPath?: string;
+  lastKnownTitle?: string;
+  lastKnownSubtitle?: string;
+  isMissing?: boolean;
+  currentAvailability?: MediaAvailability | 'removed';
 }
 
 export interface Playlist {
@@ -205,13 +221,32 @@ export interface AppSettings {
   };
 }
 
+export interface DesktopRuntimeInfo {
+  platform: string;
+  arch: string;
+  electronVersion: string;
+  appVersion: string;
+  runtimeLabel: string;
+}
+
+export type {
+  AidemDesktopDatabaseAPI,
+  IpcErrorCode,
+  IpcErrorInfo,
+  IpcResult,
+  SaveArtworkInput,
+  StoredArtworkDTO,
+} from '../../electron/ipc/contracts';
+
 /**
- * Contract exposed by Electron preload script in future phases via contextBridge.
+ * Contract exposed by Electron preload script via contextBridge.
  * Renderer never imports Node.js directly.
  */
 export interface AidemIPCBridge {
   isDesktopRuntime: boolean;
   runtimeLabel: string;
+  getRuntimeInfo?: () => Promise<DesktopRuntimeInfo>;
+  db?: AidemDesktopDatabaseAPI;
   selectDirectory?: (kind: 'music' | 'video') => Promise<string | null>;
   scanLibrary?: (
     kind: 'music' | 'video' | 'all',

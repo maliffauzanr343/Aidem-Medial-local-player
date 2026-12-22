@@ -8,18 +8,20 @@ import {
   THEME_STORAGE_KEY,
 } from '../constants/defaults';
 import { getLibraryService } from '../services/bridge';
+import type { PersistedPlaybackState } from '../services/libraryService';
 import type {
   AddToPlaylistResult,
   AlbumSummary,
   AppSettings,
   ArtistSummary,
-  CustomArtworkEntry,
   CustomArtworkMap,
+  CustomArtworkSaveInput,
   MediaItem,
   MusicNavigationFilter,
   NavigationRoute,
   PlaybackContextSource,
   Playlist,
+  PlaylistItemRef,
   QueueItem,
   RepeatMode,
   ToastVariant,
@@ -83,13 +85,14 @@ interface AidemContextValue {
   customArtwork: CustomArtworkMap;
   getAlbumArtworkUrl: (albumId: string) => string | undefined;
   getTrackArtworkUrl: (track: Pick<Track, 'album' | 'artist' | 'albumArtist'>) => string | undefined;
-  setAlbumArtwork: (entry: CustomArtworkEntry) => Promise<boolean>;
+  setAlbumArtwork: (entry: CustomArtworkSaveInput) => Promise<boolean>;
   clearAlbumArtwork: (albumId: string) => Promise<boolean>;
 
   selectedMedia: MediaItem | null;
   playbackContext: PlaybackContextSource;
   selectMedia: (item: MediaItem, context?: PlaybackContextSource) => boolean;
   shuffleAndPlay: (items: MediaItem[], context: PlaybackContextSource) => boolean;
+  updateVideoResumePosition: (videoId: string, resumePositionSec: number) => void;
 
   // Player preview UI preferences (no fake active playback)
   playerExpanded: boolean;
@@ -158,6 +161,31 @@ interface AidemContextValue {
 
 const AidemContext = createContext<AidemContextValue | null>(null);
 
+const SETTINGS_DEBOUNCE_MS = 300;
+const SIDEBAR_DEBOUNCE_MS = 150;
+const QUEUE_DEBOUNCE_MS = 250;
+const PLAYBACK_DEBOUNCE_MS = 400;
+const VIDEO_RESUME_DEBOUNCE_MS = 500;
+
+function createStableId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function buildPlaylistItemRef(item: MediaItem, addedAt: string): PlaylistItemRef {
+  return {
+    id: createStableId('pli'),
+    mediaId: item.id,
+    mediaType: item.type,
+    addedAt,
+    lastKnownPath: item.filePath,
+    lastKnownTitle: item.title,
+    lastKnownSubtitle: item.type === 'audio' ? item.artist : item.folderLabel,
+  };
+}
+
 function loadStoredSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(PREFERENCES_STORAGE_KEY);
@@ -201,15 +229,46 @@ function loadRecentSearches(): string[] {
   }
 }
 
+function serializeQueue(items: QueueItem[]): string {
+  return JSON.stringify(items.map((item) => [item.id, item.mediaId, item.mediaType, item.section]));
+}
+
+function serializePlayback(state: PersistedPlaybackState): string {
+  return JSON.stringify(state);
+}
+
+interface DirtySlices {
+  settings: boolean;
+  sidebar: boolean;
+  selection: boolean;
+  queue: boolean;
+  playbackPrefs: boolean;
+  playlists: boolean;
+  recentSearches: boolean;
+  customArtwork: boolean;
+  favoriteOverrides: Map<string, boolean>;
+}
+
 export function AidemProvider({ children }: { children: React.ReactNode }) {
-  // Parse stored preferences once on initial mount
+  const libraryService = useMemo(() => getLibraryService(), []);
+  const persistence = libraryService.persistence;
+  const isDesktopPersistence = Boolean(persistence);
+
+  // Parse localStorage preferences once only in browser preview mode
   const initialBootRef = useRef<{ settings: AppSettings; collapsed: boolean } | null>(null);
   if (initialBootRef.current === null) {
-    const loaded = loadStoredSettings();
-    initialBootRef.current = {
-      settings: loaded,
-      collapsed: loadInitialCollapsed(loaded),
-    };
+    if (isDesktopPersistence) {
+      initialBootRef.current = {
+        settings: DEFAULT_APP_SETTINGS,
+        collapsed: DEFAULT_APP_SETTINGS.appearance.startCollapsed,
+      };
+    } else {
+      const loaded = loadStoredSettings();
+      initialBootRef.current = {
+        settings: loaded,
+        collapsed: loadInitialCollapsed(loaded),
+      };
+    }
   }
 
   const [settings, setSettings] = useState<AppSettings>(() => initialBootRef.current!.settings);
@@ -225,10 +284,9 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
 
   const [searchOpen, setSearchOpenState] = useState(false);
   const [globalQuery, setGlobalQuery] = useState('');
-  const [recentSearches, setRecentSearches] = useState<string[]>(() => loadRecentSearches());
-
-  const libraryService = useMemo(() => getLibraryService(), []);
-  const hasUserSelectedRef = useRef(false);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() =>
+    isDesktopPersistence ? [] : loadRecentSearches()
+  );
 
   const [tracks, setTracks] = useState<Track[]>([]);
   const [videos, setVideos] = useState<VideoItem[]>([]);
@@ -257,12 +315,38 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     () => initialBootRef.current!.settings.playback.defaultPlaybackSpeed
   );
 
-  const [volume, setVolume] = useState(72);
+  const [volume, setVolumeState] = useState(72);
   const [muted, setMuted] = useState(false);
   const [shuffleEnabled, setShuffleEnabled] = useState(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
 
   const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  // Race-safety & write-deduplication refs for desktop SQLite persistence
+  const hydratedRef = useRef<boolean>(false);
+  const dirtySlicesRef = useRef<DirtySlices>({
+    settings: false,
+    sidebar: false,
+    selection: false,
+    queue: false,
+    playbackPrefs: false,
+    playlists: false,
+    recentSearches: false,
+    customArtwork: false,
+    favoriteOverrides: new Map<string, boolean>(),
+  });
+  const recentSearchIdsRef = useRef<Map<string, string>>(new Map());
+  const lastPersistedSettingsRef = useRef<string | null>(null);
+  const lastPersistedSidebarRef = useRef<boolean | null>(null);
+  const lastPersistedQueueRef = useRef<string | null>(null);
+  const lastPersistedPlaybackRef = useRef<string | null>(null);
+  const resumeTimersRef = useRef<Map<string, number>>(new Map());
+  const lastPersistedResumeRef = useRef<Map<string, number>>(new Map());
+  const latestTracksRef = useRef<Track[]>([]);
+  const latestPlaylistsRef = useRef<Playlist[]>([]);
+
+  latestTracksRef.current = tracks;
+  latestPlaylistsRef.current = playlists;
 
   const showToast = useCallback((text: string, variant: ToastVariant = 'info') => {
     setToast({ id: Date.now(), text, variant });
@@ -278,7 +362,20 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Apply Tailwind v4 dark class and persist preferences
+  const handlePersistenceError = useCallback(
+    (actionLabel: string, error: unknown) => {
+      console.error(`[Aidem Persistence] ${actionLabel}:`, error);
+      showToast(
+        error instanceof Error
+          ? `Could not save ${actionLabel}: ${error.message}`
+          : `Could not save ${actionLabel}.`,
+        'error'
+      );
+    },
+    [showToast]
+  );
+
+  // Apply Tailwind v4 dark class (and persist to localStorage ONLY in browser preview mode)
   useEffect(() => {
     const root = document.documentElement;
     if (settings.appearance.theme === 'dark') {
@@ -286,22 +383,58 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     } else {
       root.classList.remove('dark');
     }
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, settings.appearance.theme);
-      localStorage.setItem(PREFERENCES_STORAGE_KEY, JSON.stringify(settings));
-    } catch {
-      // Ignore storage quota errors
+
+    if (!isDesktopPersistence) {
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, settings.appearance.theme);
+        localStorage.setItem(PREFERENCES_STORAGE_KEY, JSON.stringify(settings));
+      } catch {
+        // Ignore storage quota errors
+      }
     }
-  }, [settings]);
+  }, [settings, isDesktopPersistence]);
+
+  // Persist settings to SQLite (debounced, skipped until hydrated and when unchanged)
+  useEffect(() => {
+    if (!persistence || !hydratedRef.current) return;
+    const serialized = JSON.stringify(settings);
+    if (serialized === lastPersistedSettingsRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      lastPersistedSettingsRef.current = serialized;
+      persistence.saveSettings(settings).catch((error) => {
+        lastPersistedSettingsRef.current = null;
+        handlePersistenceError('settings', error);
+      });
+    }, SETTINGS_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [settings, persistence, handlePersistenceError]);
 
   // Persist user's sidebar preference (never overwritten by auto-collapse)
   useEffect(() => {
-    try {
-      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(sidebarCollapsed));
-    } catch {
-      // Ignore storage quota errors
+    if (!isDesktopPersistence) {
+      try {
+        localStorage.setItem(SIDEBAR_STORAGE_KEY, String(sidebarCollapsed));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return;
     }
-  }, [sidebarCollapsed]);
+
+    if (!persistence || !hydratedRef.current) return;
+    if (sidebarCollapsed === lastPersistedSidebarRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      lastPersistedSidebarRef.current = sidebarCollapsed;
+      persistence.saveSidebarCollapsed(sidebarCollapsed).catch((error) => {
+        lastPersistedSidebarRef.current = null;
+        handlePersistenceError('sidebar preference', error);
+      });
+    }, SIDEBAR_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [sidebarCollapsed, isDesktopPersistence, persistence, handlePersistenceError]);
 
   // Single matchMedia listener for automatic sidebar collapse at < 960px window width
   useEffect(() => {
@@ -315,14 +448,32 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     return () => mq.removeEventListener('change', handleChange);
   }, []);
 
-  // Persist recent searches
+  // Persist recent searches to localStorage ONLY in browser preview mode
   useEffect(() => {
+    if (isDesktopPersistence) return;
     try {
       localStorage.setItem(RECENT_SEARCHES_STORAGE_KEY, JSON.stringify(recentSearches));
     } catch {
       // Ignore storage quota errors
     }
-  }, [recentSearches]);
+  }, [recentSearches, isDesktopPersistence]);
+
+  // Persist queue to SQLite (debounced, skipped until hydrated and when unchanged)
+  useEffect(() => {
+    if (!persistence || !hydratedRef.current) return;
+    const serialized = serializeQueue(queue);
+    if (serialized === lastPersistedQueueRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      lastPersistedQueueRef.current = serialized;
+      persistence.replaceQueue(queue).catch((error) => {
+        lastPersistedQueueRef.current = null;
+        handlePersistenceError('queue', error);
+      });
+    }, QUEUE_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [queue, persistence, handlePersistenceError]);
 
   // Keep active playback speed synced when defaultPlaybackSpeed changes in Settings
   const prevDefaultSpeedRef = useRef<number>(
@@ -335,6 +486,69 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
       setPlaybackSpeedState(nextDefault);
     }
   }, [settings.playback.defaultPlaybackSpeed]);
+
+  // Persist playback state checkpoints to SQLite (debounced, never per playback tick)
+  const selectedMediaForCheckpoint = useMemo<MediaItem | null>(() => {
+    if (!selectedMediaId) return null;
+    return tracks.find((t) => t.id === selectedMediaId) ?? videos.find((v) => v.id === selectedMediaId) ?? null;
+  }, [selectedMediaId, tracks, videos]);
+
+  const currentPlaybackSnapshot = useMemo<PersistedPlaybackState>(
+    () => ({
+      currentMediaId: selectedMediaForCheckpoint?.id ?? null,
+      currentMediaType: selectedMediaForCheckpoint?.type ?? null,
+      positionSec:
+        selectedMediaForCheckpoint?.type === 'video'
+          ? selectedMediaForCheckpoint.resumePositionSec
+          : 0,
+      volume,
+      muted,
+      shuffleEnabled,
+      repeatMode,
+      playbackSpeed,
+      context: playbackContext,
+    }),
+    [selectedMediaForCheckpoint, volume, muted, shuffleEnabled, repeatMode, playbackSpeed, playbackContext]
+  );
+
+  const latestPlaybackSnapshotRef = useRef<PersistedPlaybackState>(currentPlaybackSnapshot);
+  latestPlaybackSnapshotRef.current = currentPlaybackSnapshot;
+
+  useEffect(() => {
+    if (!persistence || !hydratedRef.current) return;
+    const serialized = serializePlayback(currentPlaybackSnapshot);
+    if (serialized === lastPersistedPlaybackRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      lastPersistedPlaybackRef.current = serialized;
+      persistence.savePlaybackState(currentPlaybackSnapshot).catch((error) => {
+        lastPersistedPlaybackRef.current = null;
+        handlePersistenceError('playback state', error);
+      });
+    }, PLAYBACK_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [currentPlaybackSnapshot, persistence, handlePersistenceError]);
+
+  // Flush final playback checkpoint on window unload (desktop mode) and clear resume timers
+  useEffect(() => {
+    if (!persistence) return;
+    const handleBeforeUnload = () => {
+      if (!hydratedRef.current) return;
+      const latest = latestPlaybackSnapshotRef.current;
+      const serialized = serializePlayback(latest);
+      if (serialized !== lastPersistedPlaybackRef.current) {
+        lastPersistedPlaybackRef.current = serialized;
+        void persistence.savePlaybackState(latest).catch(() => {});
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      resumeTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+      resumeTimersRef.current.clear();
+    };
+  }, [persistence]);
 
   // Global Ctrl+K / Cmd+K search shortcut and Escape overlay layering
   useEffect(() => {
@@ -367,12 +581,116 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Initial library & custom artwork load (race-safe: never overwrites early user selection)
+  // Initial library & state restoration (race-safe & StrictMode-safe)
   useEffect(() => {
     let active = true;
     setLibraryLoading(true);
     setLibraryError(null);
 
+    if (persistence) {
+      persistence
+        .loadPersistedState()
+        .then((persisted) => {
+          if (!active) return;
+
+          const dirty = dirtySlicesRef.current;
+
+          // Merge any favorites toggled before hydration completed
+          const hydratedTracks = persisted.snapshot.tracks.map((track) => {
+            const override = dirty.favoriteOverrides.get(track.id);
+            return override !== undefined ? { ...track, isFavorite: override } : track;
+          });
+          setTracks(hydratedTracks);
+          setVideos(persisted.snapshot.videos);
+          setVideoFolders(persisted.snapshot.folders);
+          setUnavailableCount(persisted.snapshot.unavailableCount);
+          setDuplicateCount(persisted.snapshot.duplicateCount);
+
+          persisted.snapshot.videos.forEach((video) => {
+            lastPersistedResumeRef.current.set(video.id, video.resumePositionSec);
+          });
+
+          if (!dirty.customArtwork) {
+            setCustomArtwork(persisted.customArtwork);
+          }
+
+          if (!dirty.playlists) {
+            setPlaylists(persisted.playlists);
+          }
+
+          if (!dirty.recentSearches) {
+            const nextIdMap = new Map<string, string>();
+            const nextQueries = persisted.recentSearches.map((entry) => {
+              nextIdMap.set(entry.query.trim().toLowerCase(), entry.id);
+              return entry.query;
+            });
+            recentSearchIdsRef.current = nextIdMap;
+            setRecentSearches(nextQueries);
+          }
+
+          const effectiveSettings = persisted.settings ?? DEFAULT_APP_SETTINGS;
+          lastPersistedSettingsRef.current = JSON.stringify(effectiveSettings);
+          if (!dirty.settings && persisted.settings) {
+            prevDefaultSpeedRef.current = persisted.settings.playback.defaultPlaybackSpeed;
+            setSettings(persisted.settings);
+          }
+
+          const effectiveSidebar =
+            effectiveSettings.appearance.rememberSidebarState && persisted.sidebarCollapsed !== null
+              ? persisted.sidebarCollapsed
+              : effectiveSettings.appearance.startCollapsed;
+          lastPersistedSidebarRef.current = persisted.sidebarCollapsed;
+          if (!dirty.sidebar) {
+            setSidebarCollapsedState(effectiveSidebar);
+          }
+
+          lastPersistedQueueRef.current = serializeQueue(persisted.queue);
+          if (!dirty.queue) {
+            setQueue(persisted.queue);
+          }
+
+          if (persisted.playbackState) {
+            const pb = persisted.playbackState;
+            lastPersistedPlaybackRef.current = serializePlayback(pb);
+
+            if (!dirty.playbackPrefs) {
+              setVolumeState(pb.volume);
+              setMuted(pb.muted);
+              setShuffleEnabled(pb.shuffleEnabled);
+              setRepeatMode(pb.repeatMode);
+              setPlaybackSpeedState(pb.playbackSpeed);
+            }
+
+            if (!dirty.selection) {
+              const targetExists =
+                pb.currentMediaId !== null &&
+                (hydratedTracks.some((t) => t.id === pb.currentMediaId) ||
+                  persisted.snapshot.videos.some((v) => v.id === pb.currentMediaId));
+              setSelectedMediaId(targetExists ? pb.currentMediaId : null);
+              if (pb.context) {
+                setPlaybackContext(pb.context);
+              }
+            }
+          }
+
+          hydratedRef.current = true;
+        })
+        .catch((err) => {
+          if (!active) return;
+          setLibraryError(
+            err instanceof Error ? err.message : 'Unable to load persisted library from SQLite.'
+          );
+        })
+        .finally(() => {
+          if (active) setLibraryLoading(false);
+        });
+
+      return () => {
+        active = false;
+      };
+    }
+
+    // Browser preview path using mockLibraryAdapter
     Promise.all([
       libraryService.loadLibrary(),
       libraryService.loadCustomArtwork().catch(() => ({} as CustomArtworkMap)),
@@ -380,19 +698,23 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
       .then(([snapshot, artworkMap]) => {
         if (!active) return;
 
+        const dirty = dirtySlicesRef.current;
+
         setTracks(snapshot.tracks);
         setVideos(snapshot.videos);
         setVideoFolders(snapshot.folders);
         setUnavailableCount(snapshot.unavailableCount);
         setDuplicateCount(snapshot.duplicateCount);
-        setCustomArtwork(artworkMap);
 
-        if (snapshot.initialPlaylists) {
+        if (!dirty.customArtwork) {
+          setCustomArtwork(artworkMap);
+        }
+
+        if (snapshot.initialPlaylists && !dirty.playlists) {
           setPlaylists((prev) => (prev.length === 0 ? snapshot.initialPlaylists! : prev));
         }
 
-        // Only apply default selection if user has not already selected media
-        if (!hasUserSelectedRef.current) {
+        if (!dirty.selection) {
           const defaultTrack = snapshot.tracks.find((t) => isMediaAvailable(t));
           if (defaultTrack) {
             const albumArtist = normalizeAlbumArtist(defaultTrack);
@@ -414,17 +736,19 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
               artist: albumArtist,
               label: defaultTrack.album,
             });
-            setQueue(
-              remaining.map((t, idx) => ({
-                id: `q-alb-${t.id}-${idx}`,
-                mediaId: t.id,
-                mediaType: 'audio' as const,
-                section: 'up-next' as const,
-              }))
-            );
+            if (!dirty.queue) {
+              setQueue(
+                remaining.map((t, idx) => ({
+                  id: `q-alb-${t.id}-${idx}`,
+                  mediaId: t.id,
+                  mediaType: 'audio' as const,
+                  section: 'up-next' as const,
+                }))
+              );
+            }
           } else {
             setSelectedMediaId(null);
-            setQueue([]);
+            if (!dirty.queue) setQueue([]);
           }
         }
       })
@@ -441,7 +765,7 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [libraryService]);
+  }, [libraryService, persistence]);
 
   const refreshLibrary = useCallback(async () => {
     setLibraryLoading(true);
@@ -456,8 +780,10 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
       setVideoFolders(snapshot.folders);
       setUnavailableCount(snapshot.unavailableCount);
       setDuplicateCount(snapshot.duplicateCount);
-      // Preserve custom artwork associations across refreshes
       setCustomArtwork(artworkMap);
+      if (snapshot.source === 'electron-local' && snapshot.initialPlaylists) {
+        setPlaylists(snapshot.initialPlaylists);
+      }
       showToast(
         snapshot.source === 'mock-preview'
           ? 'Refreshed preview dataset. Connect Electron to scan local disk folders.'
@@ -474,31 +800,71 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     }
   }, [libraryService, customArtwork, showToast]);
 
-  const addRecentSearch = useCallback((rawQuery: string) => {
-    const trimmed = rawQuery.trim();
-    if (!trimmed) return;
-    setRecentSearches((prev) => {
+  const addRecentSearch = useCallback(
+    (rawQuery: string) => {
+      const trimmed = rawQuery.trim();
+      if (!trimmed) return;
+      dirtySlicesRef.current.recentSearches = true;
       const normalized = trimmed.toLowerCase();
-      // Avoid consecutive duplicate queries and keep latest entry at top
-      const withoutDup = prev.filter((item) => item.toLowerCase() !== normalized);
-      return [trimmed, ...withoutDup].slice(0, MAX_RECENT_SEARCHES);
-    });
-  }, []);
 
-  const removeRecentSearch = useCallback((query: string) => {
-    const normalized = query.trim().toLowerCase();
-    setRecentSearches((prev) => prev.filter((item) => item.toLowerCase() !== normalized));
-  }, []);
+      setRecentSearches((prev) => {
+        const withoutDup = prev.filter((item) => item.toLowerCase() !== normalized);
+        return [trimmed, ...withoutDup].slice(0, MAX_RECENT_SEARCHES);
+      });
+
+      if (persistence) {
+        persistence
+          .recordRecentSearch(trimmed, MAX_RECENT_SEARCHES)
+          .then((saved) => {
+            if (saved) {
+              recentSearchIdsRef.current.set(normalized, saved.id);
+            }
+          })
+          .catch((error) => handlePersistenceError('recent search', error));
+      }
+    },
+    [persistence, handlePersistenceError]
+  );
+
+  const removeRecentSearch = useCallback(
+    (query: string) => {
+      const normalized = query.trim().toLowerCase();
+      dirtySlicesRef.current.recentSearches = true;
+      setRecentSearches((prev) => prev.filter((item) => item.toLowerCase() !== normalized));
+
+      if (persistence) {
+        const existingId = recentSearchIdsRef.current.get(normalized);
+        if (existingId) {
+          recentSearchIdsRef.current.delete(normalized);
+          persistence
+            .removeRecentSearch(existingId)
+            .catch((error) => handlePersistenceError('recent search removal', error));
+        }
+      }
+    },
+    [persistence, handlePersistenceError]
+  );
 
   const clearRecentSearches = useCallback(() => {
+    dirtySlicesRef.current.recentSearches = true;
+    recentSearchIdsRef.current.clear();
     setRecentSearches([]);
-  }, []);
+    if (persistence) {
+      persistence
+        .clearRecentSearches()
+        .catch((error) => handlePersistenceError('recent searches', error));
+    }
+  }, [persistence, handlePersistenceError]);
 
   const toggleSidebar = () => {
     if (isCompactWindow) return;
+    dirtySlicesRef.current.sidebar = true;
     setSidebarCollapsedState((prev) => !prev);
   };
-  const setSidebarCollapsed = (value: boolean) => setSidebarCollapsedState(value);
+  const setSidebarCollapsed = (value: boolean) => {
+    dirtySlicesRef.current.sidebar = true;
+    setSidebarCollapsedState(value);
+  };
 
   const albums = useMemo<AlbumSummary[]>(() => {
     const map = new Map<string, AlbumSummary>();
@@ -584,10 +950,11 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
   );
 
   const setAlbumArtwork = useCallback(
-    async (entry: CustomArtworkEntry): Promise<boolean> => {
+    async (entry: CustomArtworkSaveInput): Promise<boolean> => {
       try {
-        await libraryService.saveCustomArtwork(entry);
-        setCustomArtwork((prev) => ({ ...prev, [entry.albumId]: entry }));
+        dirtySlicesRef.current.customArtwork = true;
+        const saved = await libraryService.saveCustomArtwork(entry);
+        setCustomArtwork((prev) => ({ ...prev, [saved.albumId]: saved }));
         showToast('Updated album artwork.', 'success');
         return true;
       } catch (err) {
@@ -606,6 +973,7 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
   const clearAlbumArtwork = useCallback(
     async (albumId: string): Promise<boolean> => {
       try {
+        dirtySlicesRef.current.customArtwork = true;
         await libraryService.removeCustomArtwork(albumId);
         setCustomArtwork((prev) => {
           const next = { ...prev };
@@ -638,10 +1006,56 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     [albums]
   );
 
-  const selectedMedia = useMemo<MediaItem | null>(() => {
-    if (!selectedMediaId) return null;
-    return tracks.find((t) => t.id === selectedMediaId) ?? videos.find((v) => v.id === selectedMediaId) ?? null;
-  }, [selectedMediaId, tracks, videos]);
+  const selectedMedia = selectedMediaForCheckpoint;
+
+  const markLastPlayed = useCallback(
+    (item: MediaItem) => {
+      if (!persistence) return;
+      const timestamp = new Date().toISOString();
+      const op =
+        item.type === 'audio'
+          ? persistence.updateTrackLastPlayed(item.id, timestamp)
+          : persistence.updateVideoLastPlayed(item.id, timestamp);
+      void op.catch((error) => {
+        console.warn('[Aidem Persistence] Could not update lastPlayed:', error);
+      });
+    },
+    [persistence]
+  );
+
+  const updateVideoResumePosition = useCallback(
+    (videoId: string, resumePositionSec: number) => {
+      const clamped = Math.max(0, resumePositionSec);
+      setVideos((prev) =>
+        prev.map((video) =>
+          video.id === videoId ? { ...video, resumePositionSec: clamped } : video
+        )
+      );
+
+      if (!persistence) return;
+      const lastSaved = lastPersistedResumeRef.current.get(videoId) ?? 0;
+      if (clamped !== 0 && Math.abs(clamped - lastSaved) < 1) {
+        return;
+      }
+
+      const existingTimer = resumeTimersRef.current.get(videoId);
+      if (existingTimer !== undefined) {
+        window.clearTimeout(existingTimer);
+      }
+
+      const timer = window.setTimeout(() => {
+        resumeTimersRef.current.delete(videoId);
+        lastPersistedResumeRef.current.set(videoId, clamped);
+        persistence.updateVideoResumePosition(videoId, clamped).catch((error) => {
+          lastPersistedResumeRef.current.set(videoId, lastSaved);
+          console.warn('[Aidem Persistence] Could not save video resume position:', error);
+        });
+      }, VIDEO_RESUME_DEBOUNCE_MS);
+
+      resumeTimersRef.current.set(videoId, timer);
+    },
+    [persistence]
+  );
 
   const selectMedia = useCallback(
     (item: MediaItem, context?: PlaybackContextSource): boolean => {
@@ -653,13 +1067,15 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
         return false;
       }
 
-      hasUserSelectedRef.current = true;
+      dirtySlicesRef.current.selection = true;
+      dirtySlicesRef.current.queue = true;
       setSelectedMediaId(item.id);
       const resolvedContext: PlaybackContextSource = context ?? {
         kind: 'single',
         label: item.type === 'video' ? 'Single video' : 'Single song',
       };
       setPlaybackContext(resolvedContext);
+      markLastPlayed(item);
 
       // Synchronize upcoming queue strictly with available media from the active context
       if (resolvedContext.kind === 'playlist') {
@@ -670,8 +1086,8 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
           setQueue(
             remaining
               .filter((ref) => isMediaAvailable(getMediaById(ref.mediaId)))
-              .map((ref, idx) => ({
-                id: `q-pl-${ref.id}-${idx}`,
+              .map((ref) => ({
+                id: createStableId('q'),
                 mediaId: ref.mediaId,
                 mediaType: ref.mediaType,
                 section: 'up-next' as const,
@@ -698,8 +1114,8 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
         const startIdx = albumTracks.findIndex((t) => t.id === item.id);
         const remaining = startIdx >= 0 ? albumTracks.slice(startIdx + 1) : [];
         setQueue(
-          remaining.map((t, idx) => ({
-            id: `q-alb-${t.id}-${idx}`,
+          remaining.map((t) => ({
+            id: createStableId('q'),
             mediaId: t.id,
             mediaType: 'audio' as const,
             section: 'up-next' as const,
@@ -716,8 +1132,8 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
         const startIdx = artistTracks.findIndex((t) => t.id === item.id);
         const remaining = startIdx >= 0 ? artistTracks.slice(startIdx + 1) : [];
         setQueue(
-          remaining.map((t, idx) => ({
-            id: `q-art-${t.id}-${idx}`,
+          remaining.map((t) => ({
+            id: createStableId('q'),
             mediaId: t.id,
             mediaType: 'audio' as const,
             section: 'up-next' as const,
@@ -727,12 +1143,11 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
         return true;
       }
 
-      // Individual song or video — no fabricated upcoming items
       setQueue([]);
       showToast(`Selected "${item.title}" in player bar preview.`, 'info');
       return true;
     },
-    [playlists, tracks, getMediaById, showToast]
+    [playlists, tracks, getMediaById, markLastPlayed, showToast]
   );
 
   const shuffleAndPlay = useCallback(
@@ -745,13 +1160,16 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
 
       const shuffled = shuffleArray(playable);
       const [first, ...rest] = shuffled;
-      hasUserSelectedRef.current = true;
+      dirtySlicesRef.current.selection = true;
+      dirtySlicesRef.current.queue = true;
+      dirtySlicesRef.current.playbackPrefs = true;
       setShuffleEnabled(true);
       setSelectedMediaId(first.id);
       setPlaybackContext(context);
+      markLastPlayed(first);
       setQueue(
-        rest.map((item, idx) => ({
-          id: `q-shf-${item.id}-${Date.now()}-${idx}`,
+        rest.map((item) => ({
+          id: createStableId('q'),
           mediaId: item.id,
           mediaType: item.type,
           section: 'up-next' as const,
@@ -763,7 +1181,7 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
       );
       return true;
     },
-    [showToast]
+    [markLastPlayed, showToast]
   );
 
   const notifyPlaybackPending = () => {
@@ -781,36 +1199,75 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
   const toggleQueuePopout = () => setQueuePopoutOpen((prev) => !prev);
 
   const setPlaybackSpeed = (speed: number) => {
+    dirtySlicesRef.current.playbackPrefs = true;
     setPlaybackSpeedState(speed);
     showToast(`Playback speed preference set to ${speed}×.`, 'info');
   };
 
-  const toggleMute = () => setMuted((prev) => !prev);
-  const toggleShuffle = () => setShuffleEnabled((prev) => !prev);
+  const setVolume = (nextVolume: number) => {
+    dirtySlicesRef.current.playbackPrefs = true;
+    setVolumeState(nextVolume);
+  };
+
+  const toggleMute = () => {
+    dirtySlicesRef.current.playbackPrefs = true;
+    setMuted((prev) => !prev);
+  };
+  const toggleShuffle = () => {
+    dirtySlicesRef.current.playbackPrefs = true;
+    setShuffleEnabled((prev) => !prev);
+  };
   const cycleRepeat = () => {
+    dirtySlicesRef.current.playbackPrefs = true;
     setRepeatMode((prev) => (prev === 'off' ? 'all' : prev === 'all' ? 'once' : 'off'));
   };
 
   const toggleFavorite = (trackId: string) => {
+    const existing = latestTracksRef.current.find((t) => t.id === trackId);
+    if (!existing) return;
+    const nextFavorite = !existing.isFavorite;
+    dirtySlicesRef.current.favoriteOverrides.set(trackId, nextFavorite);
+
     setTracks((prev) =>
       prev.map((track) =>
-        track.id === trackId ? { ...track, isFavorite: !track.isFavorite } : track
+        track.id === trackId ? { ...track, isFavorite: nextFavorite } : track
       )
     );
+
+    if (persistence) {
+      persistence.setFavorite('audio', trackId, nextFavorite).catch((error) => {
+        dirtySlicesRef.current.favoriteOverrides.delete(trackId);
+        setTracks((prev) =>
+          prev.map((track) =>
+            track.id === trackId ? { ...track, isFavorite: !nextFavorite } : track
+          )
+        );
+        handlePersistenceError('favorite', error);
+      });
+    }
   };
 
   const createPlaylist = (name: string): Playlist => {
     const trimmed = name.trim();
     const now = new Date().toISOString();
     const newPlaylist: Playlist = {
-      id: `pl-${Date.now()}`,
+      id: createStableId('pl'),
       name: trimmed,
       description: '',
       createdAt: now,
       updatedAt: now,
       items: [],
     };
+    dirtySlicesRef.current.playlists = true;
     setPlaylists((prev) => [newPlaylist, ...prev]);
+
+    if (persistence) {
+      persistence.createPlaylist(newPlaylist).catch((error) => {
+        setPlaylists((prev) => prev.filter((pl) => pl.id !== newPlaylist.id));
+        handlePersistenceError('playlist', error);
+      });
+    }
+
     showToast(`Created empty playlist "${trimmed}".`, 'success');
     return newPlaylist;
   };
@@ -819,21 +1276,23 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     const trimmed = name.trim();
     const now = new Date().toISOString();
     const newPlaylist: Playlist = {
-      id: `pl-${Date.now()}`,
+      id: createStableId('pl'),
       name: trimmed,
       description: '',
       createdAt: now,
       updatedAt: now,
-      items: [
-        {
-          id: `pli-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          mediaId: item.id,
-          mediaType: item.type,
-          addedAt: now,
-        },
-      ],
+      items: [buildPlaylistItemRef(item, now)],
     };
+    dirtySlicesRef.current.playlists = true;
     setPlaylists((prev) => [newPlaylist, ...prev]);
+
+    if (persistence) {
+      persistence.createPlaylist(newPlaylist).catch((error) => {
+        setPlaylists((prev) => prev.filter((pl) => pl.id !== newPlaylist.id));
+        handlePersistenceError('playlist', error);
+      });
+    }
+
     showToast(`Created "${trimmed}" and added "${item.title}".`, 'success');
     return newPlaylist;
   };
@@ -841,20 +1300,42 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
   const renamePlaylist = (id: string, name: string) => {
     const trimmed = name.trim();
     if (!trimmed) return;
+    const previous = latestPlaylistsRef.current.find((pl) => pl.id === id);
+    dirtySlicesRef.current.playlists = true;
     setPlaylists((prev) =>
       prev.map((pl) =>
         pl.id === id ? { ...pl, name: trimmed, updatedAt: new Date().toISOString() } : pl
       )
     );
+
+    if (persistence) {
+      persistence.updatePlaylist(id, { name: trimmed }).catch((error) => {
+        if (previous) {
+          setPlaylists((prev) => prev.map((pl) => (pl.id === id ? previous : pl)));
+        }
+        handlePersistenceError('playlist name', error);
+      });
+    }
+
     showToast(`Renamed playlist to "${trimmed}".`, 'success');
   };
 
   const deletePlaylist = (id: string) => {
-    const target = playlists.find((p) => p.id === id);
+    const previousList = latestPlaylistsRef.current;
+    const target = previousList.find((p) => p.id === id);
+    dirtySlicesRef.current.playlists = true;
     setPlaylists((prev) => prev.filter((pl) => pl.id !== id));
     if (activePlaylistId === id) {
       setActivePlaylistId(null);
     }
+
+    if (persistence) {
+      persistence.deletePlaylist(id).catch((error) => {
+        setPlaylists(previousList);
+        handlePersistenceError('playlist deletion', error);
+      });
+    }
+
     if (target) {
       showToast(`Deleted playlist "${target.name}".`, 'info');
     }
@@ -872,25 +1353,34 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
       return 'duplicate';
     }
     try {
+      const now = new Date().toISOString();
+      const newRef = buildPlaylistItemRef(item, now);
+      dirtySlicesRef.current.playlists = true;
       setPlaylists((prev) =>
         prev.map((pl) =>
           pl.id === playlistId
             ? {
                 ...pl,
-                updatedAt: new Date().toISOString(),
-                items: [
-                  ...pl.items,
-                  {
-                    id: `pli-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                    mediaId: item.id,
-                    mediaType: item.type,
-                    addedAt: new Date().toISOString(),
-                  },
-                ],
+                updatedAt: now,
+                items: [...pl.items, newRef],
               }
             : pl
         )
       );
+
+      if (persistence) {
+        persistence.addPlaylistItem(playlistId, newRef).catch((error) => {
+          setPlaylists((prev) =>
+            prev.map((pl) =>
+              pl.id === playlistId
+                ? { ...pl, items: pl.items.filter((ref) => ref.id !== newRef.id) }
+                : pl
+            )
+          );
+          handlePersistenceError('playlist item', error);
+        });
+      }
+
       showToast(`Added "${item.title}" to "${target.name}".`, 'success');
       return 'added';
     } catch {
@@ -900,6 +1390,8 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
   };
 
   const removeItemFromPlaylist = (playlistId: string, itemRefId: string) => {
+    const previousPlaylist = latestPlaylistsRef.current.find((pl) => pl.id === playlistId);
+    dirtySlicesRef.current.playlists = true;
     setPlaylists((prev) =>
       prev.map((pl) =>
         pl.id === playlistId
@@ -911,6 +1403,17 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
           : pl
       )
     );
+
+    if (persistence) {
+      persistence.removePlaylistItem(playlistId, itemRefId).catch((error) => {
+        if (previousPlaylist) {
+          setPlaylists((prev) =>
+            prev.map((pl) => (pl.id === playlistId ? previousPlaylist : pl))
+          );
+        }
+        handlePersistenceError('playlist item removal', error);
+      });
+    }
   };
 
   const movePlaylistItem = (
@@ -918,20 +1421,40 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     itemRefId: string,
     direction: 'up' | 'down'
   ) => {
+    const previousPlaylist = latestPlaylistsRef.current.find((pl) => pl.id === playlistId);
+    if (!previousPlaylist) return;
+    const idx = previousPlaylist.items.findIndex((i) => i.id === itemRefId);
+    if (idx === -1) return;
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= previousPlaylist.items.length) return;
+
+    const reordered = reorderList(previousPlaylist.items, idx, targetIdx);
+    dirtySlicesRef.current.playlists = true;
     setPlaylists((prev) =>
-      prev.map((pl) => {
-        if (pl.id !== playlistId) return pl;
-        const idx = pl.items.findIndex((i) => i.id === itemRefId);
-        if (idx === -1) return pl;
-        const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-        if (targetIdx < 0 || targetIdx >= pl.items.length) return pl;
-        return {
-          ...pl,
-          items: reorderList(pl.items, idx, targetIdx),
-          updatedAt: new Date().toISOString(),
-        };
-      })
+      prev.map((pl) =>
+        pl.id === playlistId
+          ? {
+              ...pl,
+              items: reordered,
+              updatedAt: new Date().toISOString(),
+            }
+          : pl
+      )
     );
+
+    if (persistence) {
+      persistence
+        .reorderPlaylistItems(
+          playlistId,
+          reordered.map((item) => item.id)
+        )
+        .catch((error) => {
+          setPlaylists((prev) =>
+            prev.map((pl) => (pl.id === playlistId ? previousPlaylist : pl))
+          );
+          handlePersistenceError('playlist order', error);
+        });
+    }
   };
 
   const reorderPlaylistItems = (
@@ -940,19 +1463,39 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     toItemId: string
   ) => {
     if (fromItemId === toItemId) return;
+    const previousPlaylist = latestPlaylistsRef.current.find((pl) => pl.id === playlistId);
+    if (!previousPlaylist) return;
+    const fromIdx = previousPlaylist.items.findIndex((i) => i.id === fromItemId);
+    const toIdx = previousPlaylist.items.findIndex((i) => i.id === toItemId);
+    if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+
+    const reordered = reorderList(previousPlaylist.items, fromIdx, toIdx);
+    dirtySlicesRef.current.playlists = true;
     setPlaylists((prev) =>
-      prev.map((pl) => {
-        if (pl.id !== playlistId) return pl;
-        const fromIdx = pl.items.findIndex((i) => i.id === fromItemId);
-        const toIdx = pl.items.findIndex((i) => i.id === toItemId);
-        if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return pl;
-        return {
-          ...pl,
-          items: reorderList(pl.items, fromIdx, toIdx),
-          updatedAt: new Date().toISOString(),
-        };
-      })
+      prev.map((pl) =>
+        pl.id === playlistId
+          ? {
+              ...pl,
+              items: reordered,
+              updatedAt: new Date().toISOString(),
+            }
+          : pl
+      )
     );
+
+    if (persistence) {
+      persistence
+        .reorderPlaylistItems(
+          playlistId,
+          reordered.map((item) => item.id)
+        )
+        .catch((error) => {
+          setPlaylists((prev) =>
+            prev.map((pl) => (pl.id === playlistId ? previousPlaylist : pl))
+          );
+          handlePersistenceError('playlist order', error);
+        });
+    }
   };
 
   const addToQueue = (item: MediaItem, section: 'up-next' | 'play-later' = 'up-next') => {
@@ -964,8 +1507,9 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
+    dirtySlicesRef.current.queue = true;
     const newItem: QueueItem = {
-      id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: createStableId('q'),
       mediaId: item.id,
       mediaType: item.type,
       section,
@@ -989,10 +1533,12 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
   };
 
   const removeFromQueue = (queueItemId: string) => {
+    dirtySlicesRef.current.queue = true;
     setQueue((prev) => prev.filter((item) => item.id !== queueItemId));
   };
 
   const moveQueueItem = (queueItemId: string, direction: 'up' | 'down') => {
+    dirtySlicesRef.current.queue = true;
     setQueue((prev) => {
       const idx = prev.findIndex((i) => i.id === queueItemId);
       if (idx === -1) return prev;
@@ -1005,23 +1551,25 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
 
   const reorderQueueItems = (fromQueueId: string, toQueueId: string) => {
     if (fromQueueId === toQueueId) return;
+    dirtySlicesRef.current.queue = true;
     setQueue((prev) => {
       const fromIdx = prev.findIndex((i) => i.id === fromQueueId);
       const toIdx = prev.findIndex((i) => i.id === toQueueId);
       if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return prev;
-      // Keep drag reordering scoped within the same section
       if (prev[fromIdx].section !== prev[toIdx].section) return prev;
       return reorderList(prev, fromIdx, toIdx);
     });
   };
 
   const setQueueItemSection = (queueItemId: string, section: 'up-next' | 'play-later') => {
+    dirtySlicesRef.current.queue = true;
     setQueue((prev) =>
       prev.map((item) => (item.id === queueItemId ? { ...item, section } : item))
     );
   };
 
   const clearQueue = () => {
+    dirtySlicesRef.current.queue = true;
     setQueue([]);
     showToast('Cleared play queue.', 'info');
   };
@@ -1032,28 +1580,50 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     if (!trimmed) return null;
     const now = new Date().toISOString();
     const newPlaylist: Playlist = {
-      id: `pl-${Date.now()}`,
+      id: createStableId('pl'),
       name: trimmed,
       description: 'Saved from play queue.',
       createdAt: now,
       updatedAt: now,
-      items: queue.map((q, index) => ({
-        id: `pli-${Date.now()}-${index}`,
-        mediaId: q.mediaId,
-        mediaType: q.mediaType,
-        addedAt: now,
-      })),
+      items: queue.map((q) => {
+        const media = getMediaById(q.mediaId);
+        return {
+          id: createStableId('pli'),
+          mediaId: q.mediaId,
+          mediaType: q.mediaType,
+          addedAt: now,
+          lastKnownPath: media?.filePath,
+          lastKnownTitle: media?.title,
+          lastKnownSubtitle: media
+            ? media.type === 'audio'
+              ? media.artist
+              : media.folderLabel
+            : undefined,
+        };
+      }),
     };
+    dirtySlicesRef.current.playlists = true;
     setPlaylists((prev) => [newPlaylist, ...prev]);
+
+    if (persistence) {
+      persistence.createPlaylist(newPlaylist).catch((error) => {
+        setPlaylists((prev) => prev.filter((pl) => pl.id !== newPlaylist.id));
+        handlePersistenceError('playlist', error);
+      });
+    }
+
     showToast(`Saved ${queue.length} items to "${trimmed}".`, 'success');
     return newPlaylist;
   };
 
   const updateSettings = (updater: (prev: AppSettings) => AppSettings) => {
+    dirtySlicesRef.current.settings = true;
     setSettings((prev) => updater(prev));
   };
 
   const resetSettings = () => {
+    dirtySlicesRef.current.settings = true;
+    dirtySlicesRef.current.playbackPrefs = true;
     setSettings(DEFAULT_APP_SETTINGS);
     setPlaybackSpeedState(DEFAULT_APP_SETTINGS.playback.defaultPlaybackSpeed);
     showToast('Reset preferences to defaults.', 'info');
@@ -1114,6 +1684,7 @@ export function AidemProvider({ children }: { children: React.ReactNode }) {
     playbackContext,
     selectMedia,
     shuffleAndPlay,
+    updateVideoResumePosition,
     playerExpanded,
     setPlayerExpanded,
     togglePlayerExpanded,
